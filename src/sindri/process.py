@@ -28,6 +28,10 @@ import sindri.utils.misc
 
 FIGSIZE_DEFAULT = (8, 24)
 
+# Most recently loaded data for each server unit, as
+# {data_subdir: (file_signature, status_data)}
+_SERVER_DATA_CACHE = {}
+
 
 def get_status_data_paths(
         n_days=None,
@@ -136,12 +140,47 @@ def ingest_status_data_client(
     return status_data
 
 
+def get_file_signature(paths):
+    """Get a value that changes if the given files are added to or modified."""
+    signature = []
+    for path in paths:
+        file_stat = path.stat()
+        signature.append(
+            (path.as_posix(), file_stat.st_mtime_ns, file_stat.st_size))
+    return tuple(signature)
+
+
 def ingest_status_data_server(
         n_days=None, data_dir=DATA_DIR_SERVER, unit_dirs=UNIT_DIRS_SERVER):
+    """
+    Load the status data for each unit, re-reading only units that changed.
+
+    The server calls this every few seconds, but most units' files change far
+    less often. Besides the wasted CPU time, every ``pandas.read_csv`` call
+    leaks a little memory in Pandas 1.3 through at least 2.0, which adds up.
+
+    The returned data is shared between calls, so it must not be modified.
+    """
     status_data_units = {}
     for unit_dir in unit_dirs:
         data_subdir = data_dir / unit_dir / DATA_SUBDIR_SERVER
         try:
+            # Get this before loading, so a write during the load isn't missed
+            file_signature = get_file_signature(get_status_data_paths(
+                n_days=n_days,
+                data_dir=data_subdir,
+                glob_pattern=GLOB_PATTERN_SERVER,
+                ))
+            cached_signature, status_data = _SERVER_DATA_CACHE.get(
+                data_subdir, (None, None))
+            if cached_signature == file_signature:
+                status_data_units[unit_dir.stem] = status_data
+                continue
+
+            # Free the outdated data before loading its replacement
+            status_data = None
+            _SERVER_DATA_CACHE.pop(data_subdir, None)
+
             raw_status_data = load_status_data(
                 n_days=n_days,
                 data_dir=data_subdir,
@@ -154,6 +193,7 @@ def ingest_status_data_server(
             print(f"{type(error).__name__}: {error}")
             continue
 
+        _SERVER_DATA_CACHE[data_subdir] = (file_signature, status_data)
         status_data_units[unit_dir.stem] = status_data
     return status_data_units
 
